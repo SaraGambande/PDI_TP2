@@ -23,7 +23,6 @@ Versiones con las que se desarrolló y probó el trabajo:
 | opencv-python | 5.1.0 |
 | numpy | 2.5.5 |
 | matplotlib | 3.11.2 |
-| reportlab (solo para regenerar el informe) | 5.1.3 |
 
 Instalación en un entorno virtual:
 
@@ -34,7 +33,7 @@ source .venv/bin/activate
 # Windows
 .venv\Scripts\activate
 
-pip install opencv-python==5.1.0.95 numpy==2.5.5 matplotlib==3.11.2 reportlab==5.1.3
+pip install opencv-python==5.1.0.95 numpy==2.5.5 matplotlib==3.11.2
 ```
 
 ## Estructura
@@ -51,7 +50,6 @@ pip install opencv-python==5.1.0.95 numpy==2.5.5 matplotlib==3.11.2 reportlab==5
 │   ├── notas_informe.md
 │   └── informe_figuras/
 └── informe/
-    ├── generar_informe.py        # arma el PDF del informe
     └── Informe_TP2_PDI.pdf       # informe
 ```
 
@@ -81,11 +79,3 @@ python p2/problema2.py
 ```
 
 Procesa las 12 imágenes. Por cada una muestra dos figuras (A: detección de la placa; B: segmentación de los caracteres) e imprime los resultados de cada etapa; al final muestra una figura resumen con las 12 placas. Son 25 ventanas: para ver solo el resumen, poner `MOSTRAR_CADA_IMAGEN = False` al principio del script (las figuras se guardan igual en `p2/informe_figuras/`).
-
-### Informe
-
-```bash
-python informe/generar_informe.py
-```
-
-Regenera `informe/Informe_TP2_PDI.pdf` a partir de las figuras. Hay que correr antes los scripts de los problemas.
