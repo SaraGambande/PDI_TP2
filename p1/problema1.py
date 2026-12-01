@@ -1,291 +1,275 @@
-# -----------------------------------------------------------------------------
-# TP2 PDI 2026 C2 - Problema 1: Deteccion y clasificacion de monedas y dados
-#   A. Segmentar monedas y dados automaticamente
+# TP2 - Problema 1: Detección y clasificación de monedas y dados
+#   A. Segmentar monedas y dados de forma automática
 #   B. Clasificar los tipos de moneda y contarlas
-#   C. Leer la cara superior de cada dado y contarlos
-# Stack de la catedra: cv2 + numpy + matplotlib.
-# Uso:  python problema1.py          (muestra cada etapa y guarda las figuras en informe_figuras/)
-# -----------------------------------------------------------------------------
+#   C. Leer el valor de la cara superior de cada dado y contarlos
 import os
 import cv2
 import numpy as np
 import matplotlib.pyplot as plt
 
-AQUI = os.path.dirname(os.path.abspath(__file__))
-RUTA_IMG = os.path.join(AQUI, '..', 'info', 'img', 'monedas.jpg')
-DIR_FIG = os.path.join(AQUI, 'informe_figuras')
-os.makedirs(DIR_FIG, exist_ok=True)
+CARPETA = os.path.dirname(os.path.abspath(__file__))
+RUTA_IMAGEN = os.path.join(CARPETA, '..', 'info', 'img', 'monedas.jpg')
+CARPETA_FIGURAS = os.path.join(CARPETA, 'informe_figuras')
+os.makedirs(CARPETA_FIGURAS, exist_ok=True)
 
-# --- Parametros (nada se ajusta por objeto) ----------------------------------
-ESCALA = 0.5            # se trabaja a media resolucion (mas rapido; el area se mide en esa escala)
-BG_REDUCCION = 8        # el fondo se estima sobre una version reducida 1/8
-BG_MEDIANA = 41         # ventana de la mediana (en la imagen reducida) > diametro de una moneda
-AREA_MIN = 3000         # area minima de un objeto (descarta ruido)
-UMBRAL_REDONDEZ = 0.85  # area / area del circulo minimo envolvente: moneda >= umbral, dado < umbral
-FACTOR_OTSU = 0.7       # Otsu separa el cuerpo de las monedas pero deja abiertos los bordes tenues: se baja el umbral
-K_CLASES = 3            # 10 c, 50 c, 1 peso (decision D1: las dos plateadas son la misma clase)
-PIP_CIRC_MIN = 0.70     # circularidad minima de un pip (4*pi*A/P^2)
-PIP_AREA_REL = (0.004, 0.06)  # area del pip relativa al area del dado
-
-
-# --- Helpers -----------------------------------------------------------------
-def imshow(img, new_fig=True, title=None, color_img=False, blocking=False, colorbar=False, ticks=False):
-    """Helper de la catedra para mostrar imagenes."""
-    if new_fig:
-        plt.figure()
-    if color_img:
-        plt.imshow(img)
-    else:
-        plt.imshow(img, cmap='gray')
-    plt.title(title)
-    if not ticks:
-        plt.xticks([]), plt.yticks([])
-    if colorbar:
-        plt.colorbar()
-    if new_fig:
-        plt.show(block=blocking)
+# Todos los UMBRALES se calculan solos sobre la imagen (Otsu o el método iterativo de la teoría, U3).
+# Los únicos números fijos son tamaños de ventanas y de elementos estructurales, elegidos a partir del
+# tamaño de los objetos (a media resolución una moneda mide entre ~135 y ~185 px de diámetro y un punto
+# del dado ~25 px):
+ESCALA = 0.5            # se trabaja a media resolución (la imagen original es de 3872x2680)
+REDUCCION_FONDO = 8     # el fondo se estima sobre la imagen reducida 8 veces (ahí una moneda mide ~17-23 px)
+VENTANA_MEDIANA = 41    # ~2 veces la moneda más grande en la imagen reducida: en cada ventana hay más fondo
+                        # que moneda, entonces la mediana devuelve el valor del fondo
+K_MASCARA = 21          # cierre y apertura de la máscara: tapa los cortes del borde y borra ruido; es mucho
+                        # menor que una moneda, así que no la deforma
+K_PUNTOS = 9            # apertura dentro del dado: borra manchitas de ruido y deja los puntos (~25 px). Con 7
+                        # sobrevivía una mancha redonda junto al dado 2 y se contaba como un punto más
+CANT_TIPOS_MONEDA = 3   # 10 centavos, 1 peso y 50 centavos
 
 
-def guardar(nombre):
-    """Guarda la figura actual para el informe."""
-    plt.savefig(os.path.join(DIR_FIG, nombre), dpi=110, bbox_inches='tight')
+def mostrar(imagenes, titulos, titulo_figura, archivo=None):
+    """Muestra varias imágenes una al lado de la otra (en gris si tienen 2 dimensiones)."""
+    plt.figure(figsize=(6 * len(imagenes), 5))
+    for i, (im, titulo) in enumerate(zip(imagenes, titulos)):
+        plt.subplot(1, len(imagenes), i + 1)
+        if im.ndim == 2:
+            plt.imshow(im, cmap='gray')
+        else:
+            plt.imshow(im)
+        plt.title(titulo)
+        plt.axis('off')
+    plt.suptitle(titulo_figura)
+    plt.tight_layout()
+    if archivo:
+        plt.savefig(os.path.join(CARPETA_FIGURAS, archivo), dpi=110, bbox_inches='tight')
+    plt.show()
 
 
-def contorno_de(mascara):
-    cs, _ = cv2.findContours(mascara.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    return max(cs, key=cv2.contourArea)
+def rellenar_huecos(img):
+    """Relleno de huecos con floodFill (versión 2 de la U6): se inunda el fondo desde la esquina,
+    el complemento son los huecos y se los suma a la imagen."""
+    inundada = img.copy()
+    alto, ancho = img.shape
+    mascara = np.zeros((alto + 2, ancho + 2), np.uint8)
+    cv2.floodFill(inundada, mascara, (0, 0), 255)
+    return img | cv2.bitwise_not(inundada)
+
+
+def umbral_iterativo(valores, tolerancia):
+    """Selección automática de umbral de la teoría (U3, umbralado global):
+    1) T inicial = promedio, 2) se separa en 2 grupos, 3) T = promedio de las medias de los grupos,
+    4) se repite hasta que T casi no cambia."""
+    valores = np.asarray(valores, dtype=float)
+    T = valores.mean()
+    while True:
+        T_nuevo = 0.5 * (valores[valores >= T].mean() + valores[valores < T].mean())
+        if abs(T - T_nuevo) < tolerancia:
+            return T_nuevo
+        T = T_nuevo
+
+
+def factor_forma(contorno):
+    """rho = 4*pi*A / P^2 (U7 compacidad / clasifico_celulas): 1 para un círculo, pi/4 = 0,785 para un cuadrado."""
+    area = cv2.contourArea(contorno)
+    perimetro = cv2.arcLength(contorno, True)
+    return 4 * np.pi * area / perimetro ** 2
 
 
 # =============================================================================
-# A. SEGMENTACION
+# A. SEGMENTACIÓN
 # =============================================================================
-print('=' * 70)
-print('A. SEGMENTACION')
-print('=' * 70)
+print('=' * 60)
+print('A. SEGMENTACIÓN')
+print('=' * 60)
 
-# --- A1. Carga e histograma ---------------------------------------------------
-img_bgr = cv2.imread(RUTA_IMG)
-assert img_bgr is not None, f'No se pudo leer {RUTA_IMG}'
-img_bgr = cv2.resize(img_bgr, None, fx=ESCALA, fy=ESCALA, interpolation=cv2.INTER_AREA)
-img_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
-img_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
-h, w = img_gray.shape
-print(f'[A1] Imagen cargada: {w}x{h} px (escala {ESCALA})')
+img = cv2.imread(RUTA_IMAGEN)
+if img is None:
+    raise FileNotFoundError(f"No se encontró la imagen {RUTA_IMAGEN}")
+img = cv2.resize(img, None, fx=ESCALA, fy=ESCALA)
+img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+gris = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+alto, ancho = gris.shape
+print(f"[A1] Imagen de trabajo: {ancho}x{alto} px")
 
-plt.figure(figsize=(12, 4))
-ax1 = plt.subplot(121); imshow(img_rgb, new_fig=False, title='A1. Original', color_img=True)
-plt.subplot(122); plt.hist(img_gray.ravel(), bins=256, range=[0, 256]); plt.title('A1. Histograma (fondo no uniforme: no hay un umbral global)')
-guardar('p1_A1_original_histograma.png'); plt.show(block=False)
+# --- A1. ¿Alcanza con un umbral global? --------------------------------------
+# Se prueba Otsu sobre la imagen en grises: como el fondo va de oscuro (izquierda) a claro (derecha),
+# el umbral global se queda con media imagen de fondo y no separa las monedas.
+t_global, bw_global = cv2.threshold(gris, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+print(f"[A1] Otsu global sobre grises = {t_global:.0f} -> no sirve (fondo no uniforme)")
+plt.figure(figsize=(18, 5))
+plt.subplot(131); plt.imshow(img_rgb); plt.title('Original'); plt.axis('off')
+plt.subplot(132); plt.hist(gris.ravel(), bins=256, range=[0, 256]); plt.axvline(t_global, color='r')
+plt.title(f'Histograma de grises (Otsu = {t_global:.0f})')
+plt.subplot(133); plt.imshow(bw_global, cmap='gray'); plt.title('Umbral global de Otsu'); plt.axis('off')
+plt.suptitle('A1. Con un umbral global no se pueden separar los objetos')
+plt.tight_layout()
+plt.savefig(os.path.join(CARPETA_FIGURAS, 'p1_A1_original_histograma.png'), dpi=110, bbox_inches='tight')
+plt.show()
 
-# --- A2. Correccion del fondo no uniforme -------------------------------------
-# Se estima el fondo en Lab con una mediana grande sobre la imagen reducida (el fondo ocupa la
-# mayor parte de la imagen) y se mide la distancia de color de cada pixel al fondo estimado.
-lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-chico = cv2.resize(lab, None, fx=1 / BG_REDUCCION, fy=1 / BG_REDUCCION, interpolation=cv2.INTER_AREA)
-fondo = np.dstack([cv2.medianBlur(np.ascontiguousarray(chico[:, :, k]).astype(np.uint8), BG_MEDIANA)
-                   for k in range(3)]).astype(np.float32)
-fondo = cv2.resize(fondo, (w, h), interpolation=cv2.INTER_LINEAR)
-fondo = cv2.GaussianBlur(fondo, (0, 0), 20)
-dist = np.clip(np.sqrt(((lab - fondo) ** 2).sum(axis=2)), 0, 255).astype(np.uint8)
-print(f'[A2] Distancia al fondo: percentiles 50/90/99 = {np.percentile(dist, [50, 90, 99])}')
+# --- A2. Modelo del fondo y diferencia con el fondo ---------------------------
+# Es el umbralado local de la teoría (U3): g = 1 si |f(x,y) - fondo(x,y)| >= T0.
+# - Top-hat (U6) no sirve acá: solo detecta objetos MÁS CLAROS que el fondo, y a la derecha hay monedas
+#   más oscuras que el fondo. Además, en el centro las monedas están tan juntas que el elemento estructural
+#   (más grande que una moneda) no entra entre ellas y el fondo queda mal estimado.
+# - Por eso el fondo se estima con una MEDIANA grande (U2), que borra los objetos claros y los oscuros,
+#   y se usa la diferencia absoluta (cv2.absdiff, como en el top-hat manual de la U6).
+# - En grises hay monedas plateadas con casi el mismo brillo que el fondo, así que se hace por canal
+#   (B, G y R) y se toma el máximo: un píxel es objeto si difiere del fondo en cualquiera de los 3 canales.
+img_chica = cv2.resize(img, None, fx=1 / REDUCCION_FONDO, fy=1 / REDUCCION_FONDO)
+fondo_chico = cv2.merge([cv2.medianBlur(canal, VENTANA_MEDIANA) for canal in cv2.split(img_chica)])
+fondo = cv2.resize(fondo_chico, (ancho, alto))
+diferencia = cv2.absdiff(img, fondo).max(axis=2)
+mostrar([cv2.cvtColor(fondo, cv2.COLOR_BGR2RGB), diferencia],
+        ['Fondo estimado (mediana)', 'Diferencia con el fondo (máximo de los 3 canales)'],
+        'A2. Corrección del fondo no uniforme', 'p1_A2_fondo_corregido.png')
 
-plt.figure(figsize=(12, 4))
-ax1 = plt.subplot(121); imshow(cv2.cvtColor(fondo.astype(np.uint8), cv2.COLOR_LAB2RGB), new_fig=False, title='A2. Fondo estimado', color_img=True)
-plt.subplot(122, sharex=ax1, sharey=ax1); imshow(dist, new_fig=False, title='A2. Distancia de color al fondo')
-guardar('p1_A2_fondo_corregido.png'); plt.show(block=False)
+# --- A3. Umbral de Otsu sobre la diferencia ------------------------------------
+t_otsu, mascara = cv2.threshold(diferencia, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+print(f"[A3] Umbral de Otsu sobre la diferencia = {t_otsu:.0f}")
+mostrar([mascara], [f'Otsu = {t_otsu:.0f}'], 'A3. Máscara binaria', 'p1_A3_mascara.png')
 
-# --- A3. Umbralizacion (Otsu sobre la distancia al fondo) ---------------------
-t_otsu, _ = cv2.threshold(dist, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-umbral = t_otsu * FACTOR_OTSU
-_, bw = cv2.threshold(dist, umbral, 255, cv2.THRESH_BINARY)
-print(f'[A3] Otsu = {t_otsu:.0f} -> umbral usado = {umbral:.0f}')
-plt.figure(); imshow(bw, new_fig=False, title=f'A3. Mascara binaria (umbral = {umbral:.0f}, Otsu = {t_otsu:.0f})')
-guardar('p1_A3_mascara.png'); plt.show(block=False)
+# --- A4. Morfología: cierre + relleno de huecos + apertura -------------------
+# El interior de las monedas (relieve) y algunos bordes quedan incompletos: el cierre une los cortes del
+# borde, el relleno completa el interior y la apertura borra el ruido y suaviza el contorno.
+ee = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (K_MASCARA, K_MASCARA))
+cerrada = cv2.morphologyEx(mascara, cv2.MORPH_CLOSE, ee)
+rellena = rellenar_huecos(cerrada)
+limpia = cv2.morphologyEx(rellena, cv2.MORPH_OPEN, ee)
+mostrar([cerrada, rellena, limpia], ['Cierre', 'Relleno de huecos', 'Apertura'],
+        'A4. Morfología', 'p1_A4_morfologia.png')
 
-# --- A4. Morfologia: cierre + relleno de huecos + apertura --------------------
-# Los bordes de cada objeto salen cerrados pero el interior (relieve) queda con huecos:
-# se cierra, se rellena el contorno externo y se abre para sacar rebabas.
-se_c = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-se_a = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-cerrada = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, se_c)
-contornos, _ = cv2.findContours(cerrada, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-rellena = np.zeros_like(bw)
-cv2.drawContours(rellena, contornos, -1, 255, -1)
-limpia = cv2.morphologyEx(rellena, cv2.MORPH_OPEN, se_a)
+# --- A5. Componentes conectadas ------------------------------------------------
+num_objetos, etiquetas, stats, centroides = cv2.connectedComponentsWithStats(limpia, connectivity=8, ltype=cv2.CV_32S)
+print(f"[A5] Objetos encontrados: {num_objetos - 1}")
+etiquetas_color = cv2.applyColorMap(np.uint8(255 / (num_objetos - 1) * etiquetas), cv2.COLORMAP_JET)
+etiquetas_color[etiquetas == 0] = 0
+mostrar([cv2.cvtColor(etiquetas_color, cv2.COLOR_BGR2RGB)], [f'{num_objetos - 1} objetos'],
+        'A5. Componentes conectadas', 'p1_A5_etiquetas.png')
 
-plt.figure(figsize=(12, 4))
-ax1 = plt.subplot(121); imshow(cerrada, new_fig=False, title='A4. Cierre')
-plt.subplot(122, sharex=ax1, sharey=ax1); imshow(limpia, new_fig=False, title='A4. Relleno de huecos + apertura')
-guardar('p1_A4_morfologia.png'); plt.show(block=False)
+# --- A6. Monedas vs dados con el factor de forma -------------------------------
+# rho = 4*pi*A/P^2: círculo = 1, cuadrado = 0,785. El umbral entre los dos grupos se calcula con el
+# método iterativo de la teoría aplicado a los valores de rho (no se fija a mano).
+objetos = []
+for i in range(1, num_objetos):
+    objeto = (etiquetas == i).astype(np.uint8)
+    contornos, _ = cv2.findContours(objeto, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    objetos.append({'id': i, 'contorno': contornos[0], 'area': stats[i, cv2.CC_STAT_AREA],
+                    'rho': factor_forma(contornos[0]), 'centro': centroides[i]})
 
-# --- A5. Componentes conexas --------------------------------------------------
-n, etiquetas, stats, centroides = cv2.connectedComponentsWithStats(limpia, connectivity=8)
-objetos = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= AREA_MIN]
-print(f'[A5] Componentes conexas: {n - 1}; con area >= {AREA_MIN}: {len(objetos)}')
+umbral_rho = umbral_iterativo([o['rho'] for o in objetos], 0.001)
+monedas = [o for o in objetos if o['rho'] >= umbral_rho]
+dados = [o for o in objetos if o['rho'] < umbral_rho]
 
-rng = np.random.RandomState(1)
-paleta = rng.randint(60, 255, (n, 3)).astype(np.uint8); paleta[0] = 0
-col = paleta[etiquetas].copy()
-for i in range(1, n):
-    if i not in objetos:
-        col[etiquetas == i] = 0
-plt.figure(); imshow(col, new_fig=False, title=f'A5. {len(objetos)} objetos etiquetados', color_img=True)
-guardar('p1_A5_etiquetas.png'); plt.show(block=False)
-
-# --- A6. Separar monedas de dados ---------------------------------------------
-# Descriptores de forma (ver 'Factor de Forma.txt'): 1/Fp = P^2/A (circulo ideal = 12.57).
-# El factor de forma del cuadrado (16) esta muy cerca del de un circulo con borde ruidoso, asi que
-# se usa ademas la "redondez" = A / area del circulo minimo envolvente (circulo ~1, cuadrado ~0.64).
-objs = []
-for i in objetos:
-    mk = (etiquetas == i).astype(np.uint8)
-    cnt = contorno_de(mk)
-    A = cv2.contourArea(cnt)
-    P = cv2.arcLength(cnt, True)
-    (_, _), r = cv2.minEnclosingCircle(cnt)
-    objs.append(dict(id=i, mask=mk, cnt=cnt, A=A, P=P, invFp=P * P / A, redondez=A / (np.pi * r * r),
-                     bbox=stats[i, :4], c=centroides[i], d=np.sqrt(4 * A / np.pi)))
-    objs[-1]['tipo'] = 'moneda' if objs[-1]['redondez'] >= UMBRAL_REDONDEZ else 'dado'
-
-print('[A6] id   centro        area    1/Fp  redondez  tipo')
-for o in objs:
-    print(f"      {o['id']:2d}  ({o['c'][0]:5.0f},{o['c'][1]:5.0f})  {o['A']:7.0f}  {o['invFp']:5.2f}  {o['redondez']:.3f}    {o['tipo']}")
-monedas = [o for o in objs if o['tipo'] == 'moneda']
-dados = [o for o in objs if o['tipo'] == 'dado']
-print(f'[A6] Monedas: {len(monedas)} | Dados: {len(dados)}')
+print(f"[A6] Umbral automático de rho = {umbral_rho:.3f}")
+print("      id   área    rho   tipo")
+for o in objetos:
+    print(f"      {o['id']:2d}  {o['area']:6d}  {o['rho']:.3f}  {'moneda' if o['rho'] >= umbral_rho else 'dado'}")
+print(f"[A6] Monedas: {len(monedas)} | Dados: {len(dados)}")
 
 vis = img_rgb.copy()
-for o in objs:
-    color = (0, 200, 0) if o['tipo'] == 'moneda' else (255, 0, 0)
-    cv2.drawContours(vis, [o['cnt']], -1, color, 4)
-plt.figure(); imshow(vis, new_fig=False, title=f'A6. Monedas (verde): {len(monedas)} | Dados (rojo): {len(dados)}', color_img=True)
-guardar('p1_A6_monedas_vs_dados.png'); plt.show(block=False)
+cv2.drawContours(vis, [o['contorno'] for o in monedas], -1, (0, 200, 0), 4)
+cv2.drawContours(vis, [o['contorno'] for o in dados], -1, (255, 0, 0), 4)
+mostrar([vis], [f'Monedas (verde): {len(monedas)} | Dados (rojo): {len(dados)}'],
+        f'A6. Separación por factor de forma (umbral rho = {umbral_rho:.3f})', 'p1_A6_monedas_vs_dados.png')
 
 # =============================================================================
-# B. CLASIFICACION DE MONEDAS
+# B. CLASIFICACIÓN DE MONEDAS
 # =============================================================================
-print('=' * 70)
-print('B. CLASIFICACION DE MONEDAS')
-print('=' * 70)
+print('=' * 60)
+print('B. CLASIFICACIÓN DE MONEDAS')
+print('=' * 60)
 
-# --- B1. Diametro y color de cada moneda --------------------------------------
-# Color: saturacion HSV en el anillo exterior (el 50 c es dorado entero; la de 1 peso es bimetalica
-# con anillo plateado) y en el centro.
-hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-sat = hsv[:, :, 1]
-yy, xx = np.mgrid[0:h, 0:w]
-for o in monedas:
-    cx, cy = o['c']
-    rad = np.hypot(xx - cx, yy - cy) / (o['d'] / 2)
-    o['s_centro'] = float(sat[rad < 0.5].mean())
-    o['s_anillo'] = float(sat[(rad > 0.8) & (rad < 0.95) & (limpia > 0)].mean())
-print('[B1]  id  diametro  S_centro  S_anillo')
-for o in monedas:
-    print(f"      {o['id']:2d}  {o['d']:7.1f}  {o['s_centro']:7.1f}  {o['s_anillo']:7.1f}")
+# Los 3 tipos tienen tamaños distintos, así que alcanza con el área. Se agrupan con k-means (U5) en 3 grupos
+# y cada grupo se nombra por su tamaño: la más chica es la de 10 centavos, la mediana la de 1 peso y la
+# más grande la de 50 centavos. Las dos monedas plateadas de 10 centavos (con el "10" y con la cara)
+# tienen el mismo tamaño y quedan en el mismo grupo.
+areas = np.float32([o['area'] for o in monedas]).reshape(-1, 1)
+criterio = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0)
+_, grupo, centros = cv2.kmeans(areas, CANT_TIPOS_MONEDA, None, criterio, 10, cv2.KMEANS_RANDOM_CENTERS)
 
-# --- B2. Agrupamiento (kmeans de la catedra) en 3 clases por valor --------------
-# Decision D1: las dos plateadas (con "10" y con San Martin) son la misma moneda de 10 centavos;
-# se clasifica por diametro y color, no por el dibujo.
-X = np.float32([[o['d'], o['s_centro'], o['s_anillo']] for o in monedas])
-Xn = (X - X.mean(0)) / X.std(0)
-crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-4)
-_, lab_k, cen = cv2.kmeans(Xn, K_CLASES, None, crit, 20, cv2.KMEANS_PP_CENTERS)
-lab_k = lab_k.ravel()
-cen_real = cen * X.std(0) + X.mean(0)       # [diametro, S_centro, S_anillo] por cluster
+orden = np.argsort(centros.ravel())          # grupos de menor a mayor área
+nombres = {orden[0]: '10 centavos', orden[1]: '1 peso', orden[2]: '50 centavos'}
+valores = {'10 centavos': 0.10, '1 peso': 1.00, '50 centavos': 0.50}
+colores = {'10 centavos': (0, 120, 255), '1 peso': (220, 0, 220), '50 centavos': (255, 200, 0)}
+for o, g in zip(monedas, grupo.ravel()):
+    o['tipo'] = nombres[g]
 
-# --- B3. Nombrar los clusters por sus caracteristicas fisicas -----------------
-# anillo mas saturado = dorada entera (50 c); entre las otras dos, la mas grande = 1 peso.
-idx_50 = int(np.argmax(cen_real[:, 2]))
-resto = [k for k in range(K_CLASES) if k != idx_50]
-idx_1p = max(resto, key=lambda k: cen_real[k, 0])
-idx_10 = [k for k in resto if k != idx_1p][0]
-nombre = {idx_10: '10 centavos', idx_50: '50 centavos', idx_1p: '1 peso'}
-color_clase = {'10 centavos': (0, 120, 255), '50 centavos': (255, 200, 0), '1 peso': (220, 0, 220)}
-for o, k in zip(monedas, lab_k):
-    o['clase'] = nombre[k]
-for k in range(K_CLASES):
-    print(f"[B3] cluster {k} -> {nombre[k]:12s} diam={cen_real[k, 0]:.1f}  S_centro={cen_real[k, 1]:.0f}  S_anillo={cen_real[k, 2]:.0f}")
+for g in orden:
+    print(f"[B] Grupo {nombres[g]:12s}: área media = {centros[g, 0]:.0f} px")
 
-# --- B4/B5. Visualizacion y conteo --------------------------------------------
+conteo = {nombre: sum(o['tipo'] == nombre for o in monedas) for nombre in ['10 centavos', '1 peso', '50 centavos']}
+total = sum(conteo[nombre] * valores[nombre] for nombre in conteo)
+print("[B] Conteo de monedas:")
+for nombre, cantidad in conteo.items():
+    print(f"      {nombre:12s}: {cantidad}")
+print(f"      Total: {len(monedas)} monedas, ${total:.2f}")
+
 vis = img_rgb.copy()
 for o in monedas:
-    cv2.drawContours(vis, [o['cnt']], -1, color_clase[o['clase']], 5)
-    cv2.putText(vis, o['clase'].replace(' centavos', 'c'), (int(o['c'][0]) - 40, int(o['c'][1]) + 8),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 3)
-conteo = {c: sum(o['clase'] == c for o in monedas) for c in ['10 centavos', '50 centavos', '1 peso']}
-total_cent = conteo['10 centavos'] * 0.10 + conteo['50 centavos'] * 0.50 + conteo['1 peso'] * 1.0
-print('[B5] Conteo de monedas:')
-for c, v in conteo.items():
-    print(f'      {c:12s}: {v}')
-print(f'      TOTAL: {sum(conteo.values())} monedas (suma de valores: ${total_cent:.2f})')
-plt.figure(figsize=(9, 6)); imshow(vis, new_fig=False, color_img=True,
-                                   title='B. ' + ' | '.join(f'{c}: {v}' for c, v in conteo.items()))
-guardar('p1_B_clasificacion_monedas.png'); plt.show(block=False)
+    cv2.drawContours(vis, [o['contorno']], -1, colores[o['tipo']], 5)
+    x, y = int(o['centro'][0]), int(o['centro'][1])
+    cv2.putText(vis, o['tipo'].replace(' centavos', 'c'), (x - 40, y + 8), cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 3)
+mostrar([vis], [' | '.join(f'{n}: {c}' for n, c in conteo.items())],
+        'B. Clasificación de monedas', 'p1_B_clasificacion_monedas.png')
 
 # =============================================================================
 # C. DADOS
 # =============================================================================
-print('=' * 70)
+print('=' * 60)
 print('C. DADOS')
-print('=' * 70)
+print('=' * 60)
 
-# --- C1. Recorte de cada dado -------------------------------------------------
-# --- C2. Segmentacion de pips: huecos oscuros dentro de la zona clara del dado --
-# La cara superior es la mas clara y frontal; los pips de las caras laterales aparecen deformados
-# (elipses) por la perspectiva, por eso se filtran por circularidad y area.
-fig_dados = plt.figure(figsize=(12, 6 * ((len(dados) + 1) // 2)))
+# Dentro de cada dado, los puntos son las zonas oscuras. El umbral se calcula con Otsu usando solo los
+# píxeles del dado. Además de los puntos de la cara superior aparecen los de las caras laterales (se ven
+# como elipses por la perspectiva) y la sombra: se descartan con el factor de forma, de nuevo con un umbral
+# automático (método iterativo) calculado sobre todos los candidatos de los dos dados juntos.
+gris_suave = cv2.GaussianBlur(gris, (5, 5), 0)
+ee_puntos = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (K_PUNTOS, K_PUNTOS))
+candidatos = []
+for j, d in enumerate(dados):
+    x, y, w, h = stats[d['id'], :4]
+    recorte = gris_suave[y:y + h, x:x + w]
+    pixeles_dado = etiquetas[y:y + h, x:x + w] == d['id']
+    t_dado, _ = cv2.threshold(recorte[pixeles_dado].reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    oscuro = ((recorte < t_dado) & pixeles_dado).astype(np.uint8) * 255
+    oscuro = cv2.morphologyEx(oscuro, cv2.MORPH_OPEN, ee_puntos)
+    contornos, _ = cv2.findContours(oscuro, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    d['caja'], d['oscuro'], d['t_dado'] = (x, y, w, h), oscuro, t_dado
+    for c in contornos:
+        candidatos.append({'dado': j, 'contorno': c, 'rho': factor_forma(c)})
+
+umbral_puntos = umbral_iterativo([c['rho'] for c in candidatos], 0.001)
+print(f"[C] Umbral automático de rho para los puntos = {umbral_puntos:.3f}")
+
+plt.figure(figsize=(15, 5 * len(dados)))
 vis = img_rgb.copy()
-valores = []
-for j, o in enumerate(dados):
-    x, y, bw_, bh_ = o['bbox']
-    m = 6
-    y0, y1, x0, x1 = max(y - m, 0), min(y + bh_ + m, h), max(x - m, 0), min(x + bw_ + m, w)
-    rec = img_gray[y0:y1, x0:x1]
-    mk = o['mask'][y0:y1, x0:x1]
-    # umbral de Otsu dentro del dado para separar claro (caras) de oscuro (pips / sombra)
-    v = cv2.GaussianBlur(rec, (5, 5), 0)
-    t_in, _ = cv2.threshold(v[mk > 0].reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    oscuro = ((v < t_in) & (mk > 0)).astype(np.uint8) * 255
-    # el dado solo: se erosiona la mascara para no tomar su borde/sombra como pip
-    interior = cv2.erode(mk, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-    oscuro = cv2.bitwise_and(oscuro, oscuro, mask=interior)
-    oscuro = cv2.morphologyEx(oscuro, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+for j, d in enumerate(dados):
+    x, y, w, h = d['caja']
+    propios = [c for c in candidatos if c['dado'] == j]
+    puntos = [c for c in propios if c['rho'] >= umbral_puntos]
+    d['valor'] = len(puntos)
+    print(f"[C] Dado {j + 1}: Otsu interno = {d['t_dado']:.0f} | candidatos: {len(propios)} | "
+          f"rho = {[round(c['rho'], 2) for c in propios]} -> valor {d['valor']}")
 
-    # --- C3. Conteo de pips: componentes conexas filtradas por area y circularidad ---
-    cs, _ = cv2.findContours(oscuro, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    pips = []
-    for c in cs:
-        A = cv2.contourArea(c); P = cv2.arcLength(c, True)
-        if A <= 0:
-            continue
-        circ = 4 * np.pi * A / (P * P)
-        rel = A / o['A']
-        pips.append((c, A, circ, rel))
-    ok_idx = [i for i, p in enumerate(pips) if PIP_AREA_REL[0] <= p[3] <= PIP_AREA_REL[1] and p[2] >= PIP_CIRC_MIN]
-    ok = [pips[i] for i in ok_idx]
-    print(f"[C3] dado {j + 1}: umbral interno={t_in:.0f}; candidatos={len(pips)}; pips validos={len(ok)}")
-    for i, (c, A, circ, rel) in enumerate(pips):
-        M = cv2.moments(c)
-        print(f"        cand ({M['m10'] / M['m00']:.0f},{M['m01'] / M['m00']:.0f}) area_rel={rel:.4f} circ={circ:.2f} {'OK' if i in ok_idx else '--'}")
-    valores.append(len(ok))
-    o['valor'] = len(ok)
+    salida = img_rgb[y:y + h, x:x + w].copy()
+    for c in propios:
+        color = (0, 255, 0) if c['rho'] >= umbral_puntos else (255, 0, 0)
+        cv2.drawContours(salida, [c['contorno']], -1, color, 2)
+    plt.subplot(len(dados), 3, 3 * j + 1); plt.imshow(img_rgb[y:y + h, x:x + w]); plt.title(f'Dado {j + 1}'); plt.axis('off')
+    plt.subplot(len(dados), 3, 3 * j + 2); plt.imshow(d['oscuro'], cmap='gray'); plt.title(f'Zonas oscuras (Otsu = {d["t_dado"]:.0f})'); plt.axis('off')
+    plt.subplot(len(dados), 3, 3 * j + 3); plt.imshow(salida); plt.title(f'Verde = punto -> valor {d["valor"]}'); plt.axis('off')
 
-    salida = cv2.cvtColor(rec, cv2.COLOR_GRAY2RGB)
-    for i, (c, A, circ, rel) in enumerate(pips):
-        cv2.drawContours(salida, [c], -1, (0, 255, 0) if i in ok_idx else (255, 0, 0), 2)
-    plt.figure(fig_dados.number)
-    plt.subplot(len(dados), 3, 3 * j + 1); imshow(cv2.cvtColor(img_bgr[y0:y1, x0:x1], cv2.COLOR_BGR2RGB), new_fig=False, color_img=True, title=f'C1. Dado {j + 1}')
-    plt.subplot(len(dados), 3, 3 * j + 2); imshow(oscuro, new_fig=False, title='C2. Zonas oscuras (candidatos a pip)')
-    plt.subplot(len(dados), 3, 3 * j + 3); imshow(salida, new_fig=False, color_img=True, title=f'C3. Verde = pip valido -> {len(ok)}')
-    # --- C4/C5 sobre la imagen completa ---
-    cv2.drawContours(vis, [o['cnt']], -1, (255, 0, 0), 5)
-    cv2.putText(vis, str(o['valor']), (int(o['c'][0]) - 25, int(o['c'][1]) + 25), cv2.FONT_HERSHEY_SIMPLEX, 2.5, (255, 0, 0), 6)
-plt.figure(fig_dados.number); guardar('p1_C_dados_pips.png'); plt.show(block=False)
-
-print(f'[C5] Dados detectados: {len(dados)} | valores de la cara superior: {valores} | suma: {sum(valores)}')
-plt.figure(figsize=(9, 6)); imshow(vis, new_fig=False, color_img=True, title=f'C. Valores de dados: {valores}')
-guardar('p1_C_valores_sobre_imagen.png')
-
-print('=' * 70)
-print('RESUMEN: ' + ', '.join(f'{v} x {c}' for c, v in conteo.items()) + f' | dados: {valores}')
+    cv2.drawContours(vis, [d['contorno']], -1, (255, 0, 0), 5)
+    cv2.putText(vis, str(d['valor']), (int(d['centro'][0]) - 25, int(d['centro'][1]) + 25),
+                cv2.FONT_HERSHEY_SIMPLEX, 2.5, (255, 0, 0), 6)
+plt.suptitle(f'C. Puntos de cada dado (umbral rho = {umbral_puntos:.3f})')
+plt.tight_layout()
+plt.savefig(os.path.join(CARPETA_FIGURAS, 'p1_C_dados_pips.png'), dpi=110, bbox_inches='tight')
 plt.show()
+
+valores_dados = [d['valor'] for d in dados]
+print(f"[C] Dados: {len(dados)} | valores: {valores_dados} | suma: {sum(valores_dados)}")
+mostrar([vis], [f'Valores: {valores_dados}'], 'C. Valor de cada dado', 'p1_C_valores_sobre_imagen.png')
+
+print('=' * 60)
+print('RESUMEN: ' + ', '.join(f'{c} x {n}' for n, c in conteo.items()) + f' | dados: {valores_dados}')
